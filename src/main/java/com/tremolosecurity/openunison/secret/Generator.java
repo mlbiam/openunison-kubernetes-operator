@@ -53,6 +53,7 @@ import com.tremolosecurity.openunison.crd.OpenUnisonSpecKeyStoreKeyPairsKeysInne
 import com.tremolosecurity.openunison.crd.OpenUnisonSpecKeyStoreStaticKeysInner;
 import com.tremolosecurity.openunison.crd.OpenUnisonSpecKeyStoreTrustedCertificatesInner;
 import com.tremolosecurity.openunison.crd.OpenUnisonSpecKeyStoreKeyPairsKeysInner.ImportIntoKsEnum;
+import com.tremolosecurity.openunison.crd.OpenUnisonSpecKeyStoreKeyPairsKeysInner.TlsObjectTypeEnum;
 import com.tremolosecurity.openunison.kubernetes.ClusterConnection;
 import com.tremolosecurity.openunison.obj.CertificateData;
 import com.tremolosecurity.openunison.obj.WsResponse;
@@ -487,7 +488,17 @@ public class Generator {
             targetNs = keySpec.getCreateData().getTargetNamespace();
         }
 
-        System.out.println("Secret namespace : " + targetNs);
+        TlsObjectTypeEnum objectType = keySpec.getTlsObjectType();
+
+        String objLabel = "";
+
+        if (objectType == TlsObjectTypeEnum.SECRET) {
+            objLabel = "Secret";
+        } else {
+            objLabel = "ConfigMap";
+        }
+        
+        System.out.println(objLabel + "  namespace : " + targetNs);
 
         
 
@@ -496,50 +507,51 @@ public class Generator {
             secretName = keySpec.getTlsSecretName();
         } 
 
-        System.out.println("Secret name : " + secretName);
-        if (this.secretWatcher != null) {
-            this.secretWatcher.addSecret(targetNs,secretName,keySpec.getName(),ou);
-        } else {
-            System.out.println("WARNING: no secret watcher");
-        }
-
         
 
-        // check if the secret already exist
-        WsResponse resp = this.cluster.getSecret(targetNs, secretName);
-
-        if (resp.getResult() == 200) {
-            JSONObject data = (JSONObject) resp.getBody().get("data");
-            JSONObject metadata = (JSONObject) resp.getBody().get("metadata");
-            JSONObject labels = (JSONObject) metadata.get("labels");
-            if (labels == null) {
-                labels = new JSONObject();
+        System.out.println(objLabel + " name : " + secretName);
+        if (objectType == TlsObjectTypeEnum.SECRET) {
+            if (this.secretWatcher != null) {
+                this.secretWatcher.addSecret(targetNs,secretName,keySpec.getName(),ou);
+            } else {
+                System.out.println("WARNING: no secret watcher");
             }
+        } else {
+            System.out.println("Not a Secret, not creating a watch");
+        }
 
-            if (data == null) {
-                data = new JSONObject();
+        if (objectType == TlsObjectTypeEnum.CONFIGMAP) {
+            // check if the secret already exist
+            WsResponse resp = this.cluster.getConfigMap(targetNs, secretName);
+            if (resp.getResult() == 200) {
+                System.out.println("Importing certificate stored in ConfigMap " + secretName + " in " + targetNs);
+                JSONObject data = (JSONObject) resp.getBody().get("data");
+                CertUtils.importCertificate(ouKs,ksPassword,keySpec.getName(),(String)data.get(keySpec.getCreateData().getSecretInfo().getCertName()));
+            } else {
+                System.out.println("WARNING: ConfigMap " + secretName + " in " + targetNs + " does not exist, skipping");
+                
             }
+        } else {
+            // check if the secret already exist
+            WsResponse resp = this.cluster.getSecret(targetNs, secretName);
 
-
-
-            System.out.println("Secret exists");
-            if (keySpec.getReplaceIfExists() == null || ! keySpec.getReplaceIfExists()) {
-                System.out.println("Adding existing secret that should never be replaced if exists to keystore");
-                if (keySpec.getImportIntoKs() == null || keySpec.getImportIntoKs() == ImportIntoKsEnum.KEYPAIR) {
-                    System.out.println("Storing keypair into keystore");
-                    CertUtils.importKeyPairAndCert(ouKs,ksPassword,keySpec.getName(),(String)data.get(keySpec.getCreateData().getSecretInfo().getKeyName()),(String)data.get(keySpec.getCreateData().getSecretInfo().getCertName()));
-                } else if (keySpec.getImportIntoKs() == ImportIntoKsEnum.CERTIFICATE) {
-                    System.out.println("Storing just the certificate for the existing Secret");
-                    CertUtils.importCertificate(ouKs,ksPassword,keySpec.getName(),new java.lang.String(java.util.Base64.getDecoder().decode((String)data.get(keySpec.getCreateData().getSecretInfo().getCertName()))));
-                } else {
-                    System.out.println("Not storing certificate or keypair");
+            if (resp.getResult() == 200) {
+                JSONObject data = (JSONObject) resp.getBody().get("data");
+                JSONObject metadata = (JSONObject) resp.getBody().get("metadata");
+                JSONObject labels = (JSONObject) metadata.get("labels");
+                if (labels == null) {
+                    labels = new JSONObject();
                 }
 
-                return;
-                
-            } else {
-                if (labels.get("tremolo_operator_created") != null) {
-                    System.out.println("Secret exists that can be replaced");
+                if (data == null) {
+                    data = new JSONObject();
+                }
+
+
+
+                System.out.println("Secret exists");
+                if (keySpec.getReplaceIfExists() == null || ! keySpec.getReplaceIfExists()) {
+                    System.out.println("Adding existing secret that should never be replaced if exists to keystore");
                     if (keySpec.getImportIntoKs() == null || keySpec.getImportIntoKs() == ImportIntoKsEnum.KEYPAIR) {
                         System.out.println("Storing keypair into keystore");
                         CertUtils.importKeyPairAndCert(ouKs,ksPassword,keySpec.getName(),(String)data.get(keySpec.getCreateData().getSecretInfo().getKeyName()),(String)data.get(keySpec.getCreateData().getSecretInfo().getCertName()));
@@ -549,111 +561,131 @@ public class Generator {
                     } else {
                         System.out.println("Not storing certificate or keypair");
                     }
+
                     return;
-                }
-
-                
-
-
-            }
-            
-            secretExists = true;
-            
-        } 
-
-        System.out.println("Creating keypair");
-
-        CertificateData certData = new CertificateData();
-        
-        for (OpenUnisonSpecHostsInnerAnnotationsInner nvp : this.ou.getSpec().getKeyStore().getKeyPairs().getCreateKeypairTemplate()) {
-            if (nvp.getName().equalsIgnoreCase("o")) {
-                certData.setO(nvp.getValue());
-            } else if (nvp.getName().equalsIgnoreCase("c")) {
-                certData.setC(nvp.getValue());
-            } else if (nvp.getName().equalsIgnoreCase("l")) {
-                certData.setL(nvp.getValue());
-            } else if (nvp.getName().equalsIgnoreCase("ou")) {
-                certData.setOu(nvp.getValue());
-            } 
-        }
-
-        certData.setCaCert(keySpec.getCreateData().getCaCert());
-        certData.setSize(keySpec.getCreateData().getKeySize());
-
-        String serverName = keySpec.getCreateData().getServerName();
-        certData.setServerName(serverName);
-
-        if (keySpec.getCreateData().getSubjectAlternativeNames() != null) {
-            certData.setSubjectAlternativeNames(new LinkedHashMap());
-            certData.getSubjectAlternativeNames().addAll(keySpec.getCreateData().getSubjectAlternativeNames());
-        }
-
-        X509Data x509data = CertUtils.createCertificate(certData);
-        
-        JSONObject secretToCreate = new JSONObject();
-        secretToCreate.put("apiVersion", "v1");
-        secretToCreate.put("kind","Secret");
-        secretToCreate.put("type",keySpec.getCreateData().getSecretInfo().getTypeOfSecret());
-        JSONObject metadata = new JSONObject();
-        secretToCreate.put("metadata",metadata);
-        metadata.put("name", secretName);
-        metadata.put("namespace",targetNs);
-
-        // only add ownerRef for secrets that are in the current namespace
-        if (targetNs.equals(this.namespace)) {
-            metadata.put("ownerReferences",generateOwnerReferences(ou));
-        }
-        JSONObject labels = new JSONObject();
-        metadata.put("labels",labels);
-        labels.put("tremolo_operator_created", "true");
-        labels.put("operated-by","openunison-operator");
-        labels.put("app.kubernetes.io/managed-by","openunison-operator");
-        JSONObject data = new JSONObject();
-        secretToCreate.put("data", data);
-
-        data.put(keySpec.getCreateData().getSecretInfo().getCertName(), java.util.Base64.getEncoder().encodeToString(CertUtils.exportCert(x509data.getCertificate()).getBytes("UTF-8")));
-        data.put(keySpec.getCreateData().getSecretInfo().getKeyName(),java.util.Base64.getEncoder().encodeToString(CertUtils.exportKey(x509data.getKeyData().getPrivate()).getBytes("UTF-8")));
-        
-    
-        if (secretExists) {
-            String uri = "/api/v1/namespaces/" + targetNs + "/secrets/" + secretName;
-            System.out.println("Deleting existing Secret : " + uri);
-            this.cluster.delete(uri);
-        }
-
-        System.out.println("Creating new Secret");
-        WsResponse res = this.cluster.post("/api/v1/namespaces/" + targetNs + "/secrets",secretToCreate.toString());
-        
-        
-
-        if (keySpec.getCreateData().getDeletePodsLabels() != null && ! keySpec.getCreateData().getDeletePodsLabels().isEmpty()) {
-            boolean first = true;
-            String params = "";
-            for (String label : keySpec.getCreateData().getDeletePodsLabels()) {
-                if (! first) {
-                    params += "&";
                     
                 } else {
-                    first = false;
+                    if (labels.get("tremolo_operator_created") != null) {
+                        System.out.println("Secret exists that can be replaced");
+                        if (keySpec.getImportIntoKs() == null || keySpec.getImportIntoKs() == ImportIntoKsEnum.KEYPAIR) {
+                            System.out.println("Storing keypair into keystore");
+                            CertUtils.importKeyPairAndCert(ouKs,ksPassword,keySpec.getName(),(String)data.get(keySpec.getCreateData().getSecretInfo().getKeyName()),(String)data.get(keySpec.getCreateData().getSecretInfo().getCertName()));
+                        } else if (keySpec.getImportIntoKs() == ImportIntoKsEnum.CERTIFICATE) {
+                            System.out.println("Storing just the certificate for the existing Secret");
+                            CertUtils.importCertificate(ouKs,ksPassword,keySpec.getName(),new java.lang.String(java.util.Base64.getDecoder().decode((String)data.get(keySpec.getCreateData().getSecretInfo().getCertName()))));
+                        } else {
+                            System.out.println("Not storing certificate or keypair");
+                        }
+                        return;
+                    }
+
+                    
+
+
                 }
+                
+                secretExists = true;
+                
+            } 
 
-                params += "labelSelector=" + URLEncoder.encode(label,"UTF-8");
-            }   
+            System.out.println("Creating keypair");
 
-            String uriToDelete = "/api/v1/namespaces/" + targetNs + "/pods?" + params;
-            System.out.println("Deleting pods - " + uriToDelete);
-            cluster.delete(uriToDelete);
+            CertificateData certData = new CertificateData();
+            
+            for (OpenUnisonSpecHostsInnerAnnotationsInner nvp : this.ou.getSpec().getKeyStore().getKeyPairs().getCreateKeypairTemplate()) {
+                if (nvp.getName().equalsIgnoreCase("o")) {
+                    certData.setO(nvp.getValue());
+                } else if (nvp.getName().equalsIgnoreCase("c")) {
+                    certData.setC(nvp.getValue());
+                } else if (nvp.getName().equalsIgnoreCase("l")) {
+                    certData.setL(nvp.getValue());
+                } else if (nvp.getName().equalsIgnoreCase("ou")) {
+                    certData.setOu(nvp.getValue());
+                } 
+            }
+
+            certData.setCaCert(keySpec.getCreateData().getCaCert());
+            certData.setSize(keySpec.getCreateData().getKeySize());
+
+            String serverName = keySpec.getCreateData().getServerName();
+            certData.setServerName(serverName);
+
+            if (keySpec.getCreateData().getSubjectAlternativeNames() != null) {
+                certData.setSubjectAlternativeNames(new LinkedHashMap());
+                certData.getSubjectAlternativeNames().addAll(keySpec.getCreateData().getSubjectAlternativeNames());
+            }
+
+            X509Data x509data = CertUtils.createCertificate(certData);
+            
+            JSONObject secretToCreate = new JSONObject();
+            secretToCreate.put("apiVersion", "v1");
+            secretToCreate.put("kind","Secret");
+            secretToCreate.put("type",keySpec.getCreateData().getSecretInfo().getTypeOfSecret());
+            JSONObject metadata = new JSONObject();
+            secretToCreate.put("metadata",metadata);
+            metadata.put("name", secretName);
+            metadata.put("namespace",targetNs);
+
+            // only add ownerRef for secrets that are in the current namespace
+            if (targetNs.equals(this.namespace)) {
+                metadata.put("ownerReferences",generateOwnerReferences(ou));
+            }
+            JSONObject labels = new JSONObject();
+            metadata.put("labels",labels);
+            labels.put("tremolo_operator_created", "true");
+            labels.put("operated-by","openunison-operator");
+            labels.put("app.kubernetes.io/managed-by","openunison-operator");
+            JSONObject data = new JSONObject();
+            secretToCreate.put("data", data);
+
+            data.put(keySpec.getCreateData().getSecretInfo().getCertName(), java.util.Base64.getEncoder().encodeToString(CertUtils.exportCert(x509data.getCertificate()).getBytes("UTF-8")));
+            data.put(keySpec.getCreateData().getSecretInfo().getKeyName(),java.util.Base64.getEncoder().encodeToString(CertUtils.exportKey(x509data.getKeyData().getPrivate()).getBytes("UTF-8")));
+            
+        
+            if (secretExists) {
+                String uri = "/api/v1/namespaces/" + targetNs + "/secrets/" + secretName;
+                System.out.println("Deleting existing Secret : " + uri);
+                this.cluster.delete(uri);
+            }
+
+            System.out.println("Creating new Secret");
+            WsResponse res = this.cluster.post("/api/v1/namespaces/" + targetNs + "/secrets",secretToCreate.toString());
+            
+            
+
+            if (keySpec.getCreateData().getDeletePodsLabels() != null && ! keySpec.getCreateData().getDeletePodsLabels().isEmpty()) {
+                boolean first = true;
+                String params = "";
+                for (String label : keySpec.getCreateData().getDeletePodsLabels()) {
+                    if (! first) {
+                        params += "&";
+                        
+                    } else {
+                        first = false;
+                    }
+
+                    params += "labelSelector=" + URLEncoder.encode(label,"UTF-8");
+                }   
+
+                String uriToDelete = "/api/v1/namespaces/" + targetNs + "/pods?" + params;
+                System.out.println("Deleting pods - " + uriToDelete);
+                cluster.delete(uriToDelete);
+            }
+
+            if (keySpec.getImportIntoKs() == null || keySpec.getImportIntoKs() == null || keySpec.getImportIntoKs() == ImportIntoKsEnum.KEYPAIR) {
+                System.out.println("Storing the keypair into the keystore");
+                CertUtils.saveX509ToKeystore(ouKs, ksPassword, keySpec.getName(), x509data);
+            } else if (keySpec.getImportIntoKs() == ImportIntoKsEnum.CERTIFICATE) {
+                System.out.println("Importing the certificate into the keystore");
+                CertUtils.importCertificate(ouKs, ksPassword, keySpec.getName(), x509data.getCertificate());
+            } else {
+                System.out.println("Not storing at all");
+            }
         }
 
-        if (keySpec.getImportIntoKs() == null || keySpec.getImportIntoKs() == null || keySpec.getImportIntoKs() == ImportIntoKsEnum.KEYPAIR) {
-            System.out.println("Storing the keypair into the keystore");
-            CertUtils.saveX509ToKeystore(ouKs, ksPassword, keySpec.getName(), x509data);
-        } else if (keySpec.getImportIntoKs() == ImportIntoKsEnum.CERTIFICATE) {
-            System.out.println("Importing the certificate into the keystore");
-            CertUtils.importCertificate(ouKs, ksPassword, keySpec.getName(), x509data.getCertificate());
-        } else {
-            System.out.println("Not storing at all");
-        }
+        
+
+        
 
         System.out.println(String.format("Key %s finished",keySpec.getName()));
     

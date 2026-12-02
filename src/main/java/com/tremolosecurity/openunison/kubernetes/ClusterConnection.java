@@ -235,5 +235,12 @@ public class ClusterConnection {
     public HttpClient getHttp() {
         return this.http;
     }
+
+    public WsResponse getConfigMap(String namespace, String name) throws ParseException, IOException, InterruptedException, URISyntaxException {
+        String configmapUrl = "/api/v1/namespaces/" + namespace + "/configmaps/" +  name;
+        
+        WsResponse wsresp = get(configmapUrl);
+        return wsresp;
+    }
     
 }
