@@ -7,27 +7,31 @@ import java.io.InputStreamReader;
 import java.io.UnsupportedEncodingException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.text.ParseException;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.List;
-import java.util.Map;
-
-import javax.net.ssl.SSLContext;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 
 import org.joda.time.DateTime;
 import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
 import org.json.simple.parser.JSONParser;
 
-import com.fasterxml.jackson.core.JsonParser;
 import com.tremolosecurity.openunison.JSON;
 import com.tremolosecurity.openunison.crd.OpenUnison;
 import com.tremolosecurity.openunison.deployment.Updater;
@@ -38,239 +42,370 @@ import com.tremolosecurity.openunison.secret.SecretWatcher;
 import com.tremolosecurity.openunison.webhooks.WebHookManager;
 
 public class Operator {
-    ClusterConnection cluster;
-    String lastProcessedVersion;
+    private static final int DEFAULT_WATCH_TIMEOUT_SECONDS = 240;
+    private static final int MIN_WATCH_TIMEOUT_SECONDS = 120;
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration HEADER_TIMEOUT = Duration.ofSeconds(20);
+    private static final Duration LIST_BODY_TIMEOUT = Duration.ofSeconds(30);
+    private static final long INITIAL_RETRY_MILLIS = 1_000;
+    private static final long MAX_RETRY_MILLIS = 30_000;
 
-    HashSet<String> processedResources;
-    private boolean continueWatch;
-    int timeoutSeconds;
+    private final ClusterConnection cluster;
+    private final int timeoutSeconds;
+    private final Duration watchGracePeriod;
+    private final List<String> mutationHooks;
+    private final List<String> admmissionHooks;
+    private final SecretWatcher secretsToWatch;
 
+    private String lastProcessedVersion;
+    private volatile boolean stopped;
+    private Thread watchThread;
 
-    List<String> mutationHooks;
-    List<String> admmissionHooks;
+    public Operator(ClusterConnection cluster, int timeoutSeconds, List<String> admmissionHooks,
+            List<String> mutationHooks) throws Exception {
+        this(cluster, timeoutSeconds, admmissionHooks, mutationHooks, Duration.ofSeconds(15));
+    }
 
-    SecretWatcher secretsToWatch;
-
-    public Operator(ClusterConnection cluster,int timeoutSeconds, List<String> admmissionHooks, List<String> mutationHooks) throws Exception {
+    Operator(ClusterConnection cluster, int timeoutSeconds, List<String> admmissionHooks,
+            List<String> mutationHooks, Duration watchGracePeriod) throws Exception {
+        if (timeoutSeconds < 0 || watchGracePeriod.isNegative()) {
+            throw new IllegalArgumentException("Watch timeouts must be nonnegative");
+        }
         this.cluster = cluster;
-        this.processedResources = new HashSet<String>();
-        this.timeoutSeconds = timeoutSeconds;
+        this.timeoutSeconds = timeoutSeconds == 0 ? DEFAULT_WATCH_TIMEOUT_SECONDS : timeoutSeconds;
+        this.watchGracePeriod = watchGracePeriod;
         this.admmissionHooks = admmissionHooks;
         this.mutationHooks = mutationHooks;
-        this.secretsToWatch = new SecretWatcher(cluster );
+        this.secretsToWatch = new SecretWatcher(cluster);
     }
 
     public void init() throws Exception {
         JSON.setGson(JSON.createGson().create());
-        SSLContext sslCtx = cluster.generateSSLContext();
-        HttpClient http = HttpClient.newBuilder()
-                            .sslContext(sslCtx)
-                            .build();
-
-        HttpRequest get = HttpRequest.newBuilder()
-                            .uri(new URI(cluster.getWatchUrl()))
-                            .GET()
-                            .header("Authorization", String.format("Bearer %s", cluster.loadToken().trim()))
-                            .build();
-
-        HttpResponse<String> resp = http.send(get,BodyHandlers.ofString());
-
-        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            System.err.println("Could not load " + cluster.getWatchUrl() +" - " + resp.statusCode() + " / " + resp.body());
-            System.exit(1);
-        } else {
-            String json = resp.body();
-            System.out.println("Processing " + json);
-            
-            JSONObject root = (JSONObject) new JSONParser().parse(json);
-            JSONArray items = (JSONArray) root.get("items");
-            for (Object o : items) {
-                JSONObject obj = (JSONObject) o;
-                JSONObject metadata = (JSONObject) obj.get("metadata");
-                String resourceVersion = (String) metadata.get("resourceVersion");
-                if (resourceVersion != null) {
-                    if (this.processedResources.contains(resourceVersion)) {
-                        System.out.println("Version " + resourceVersion + " already processed, skipping");
-                    } else {
-                        this.lastProcessedVersion = resourceVersion;
-                        // do it
-                        System.out.println("Processing " + resourceVersion);
-                        this.processedResources.add(resourceVersion);
-                        
-                        com.tremolosecurity.openunison.crd.OpenUnison ou = JSON.getGson().fromJson(obj.toString(), OpenUnison.class);
-
-                        if (this.hasObjectChanged(obj)) {
-                            
-                            boolean succeeded = false;
-                            System.out.println("Resource " + resourceVersion + " changed, processing");
-                            try {
-
-                                this.processObject(ou, obj,(String) metadata.get("name"));
-                                succeeded = true;
-                            } catch (Throwable t) {
-                                System.out.println("Could not process request:");
-                                t.printStackTrace();
-                                succeeded = false;
-
-                            }
-
-                            patchStatus(obj, metadata, succeeded);
-                        } else {
-                            System.out.println("Resource " + resourceVersion + " has not changed, not processing");
-                            
-                            // need to still load secrets to track
-                            ou.getSpec().getKeyStore().getKeyPairs().getKeys().forEach(keySpec -> {
-                                String targetNs = cluster.getNamespace();
-                                if (keySpec.getCreateData().getTargetNamespace() != null && ! keySpec.getCreateData().getTargetNamespace().isBlank()) {
-                                    targetNs = keySpec.getCreateData().getTargetNamespace();
-                                }
-
-                                System.out.println("Secret namespace : " + targetNs);
-
-                                String secretName = keySpec.getName();
-                                if (keySpec.getTlsSecretName() != null && !keySpec.getTlsSecretName().isBlank()) {
-                                    secretName = keySpec.getTlsSecretName();
-                                } 
-
-                                System.out.println("Secret name : " + secretName);
-                                if (this.secretsToWatch != null) {
-                                    secretsToWatch.addSecret(targetNs,secretName,keySpec.getName(),ou);
-                                } else {
-                                    System.out.println("WARNING: No secret watcher!");
-                                }
-                            });
-
-                        }
-                    }
-                }
-            }
+        try (HttpClient http = newHttpClient();
+                ScheduledThreadPoolExecutor deadlines = newDeadlineExecutor()) {
+            listAndReconcile(http, deadlines);
         }
-
-
     }
 
-
-
     public void runWatch() throws Exception {
-        this.continueWatch = true;
-        SSLContext sslCtx = cluster.generateSSLContext();
-
-        while (continueWatch) {
-            HttpClient http = HttpClient.newBuilder()
-                            .sslContext(sslCtx)
-                            .build();
-
-            System.out.println("Starting watch with a timeout of " + this.timeoutSeconds + " seconds");
-            StringBuilder urlBuilder = new StringBuilder().append(cluster.getWatchUrl()).append("?watch=true&timeoutSeconds=").append(this.timeoutSeconds).append("&allowWatchBookmarks=true");
-            if (this.lastProcessedVersion != null) {
-                urlBuilder.append("&resourceVersion=").append(this.lastProcessedVersion);
+        synchronized (this) {
+            if (watchThread != null) {
+                throw new IllegalStateException("Watch is already running");
             }
+            watchThread = Thread.currentThread();
+        }
 
-            String url = urlBuilder.toString();
-            System.out.println("Watching " + url);
+        try {
+            if (stopped) {
+                return;
+            }
+            JSON.setGson(JSON.createGson().create());
+            try (HttpClient http = newHttpClient();
+                    ScheduledThreadPoolExecutor deadlines = newDeadlineExecutor()) {
+                watchWithRetries(http, deadlines);
+            }
+        } catch (InterruptedException e) {
+            if (!stopped) {
+                throw e;
+            }
+        } finally {
+            synchronized (this) {
+                stopped = true;
+                watchThread = null;
+            }
+            secretsToWatch.shutdown();
+            System.out.println("OpenUnison watch ended");
+        }
+    }
 
-            HttpRequest get = HttpRequest.newBuilder()
-                            .uri(new URI(url))
-                            .GET()
-                            .header("Authorization", String.format("Bearer %s", cluster.loadToken()))
-                            .build();
+    private HttpClient newHttpClient() throws Exception {
+        return HttpClient.newBuilder()
+                .sslContext(cluster.generateSSLContext())
+                .connectTimeout(CONNECT_TIMEOUT)
+                .build();
+    }
 
-            HttpResponse<InputStream> resp = http.send(get,BodyHandlers.ofInputStream());
+    private static ScheduledThreadPoolExecutor newDeadlineExecutor() {
+        ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1);
+        deadlines.setRemoveOnCancelPolicy(true);
+        return deadlines;
+    }
 
-            if (resp.statusCode() != 200) {
-                throw new Exception("Could not run watch : " + resp.statusCode());
-            } else {
-                BufferedReader in = new BufferedReader(new InputStreamReader(resp.body()));
-                String line = null;
-                while ((line = in.readLine()) != null) {
-                    JSONObject root = (JSONObject) new JSONParser().parse(line);
-                    String type = (String) root.get("type");
-                    JSONObject obj = (JSONObject) root.get("object");
+    private void watchWithRetries(HttpClient http, ScheduledThreadPoolExecutor deadlines) throws Exception {
+        long backoffMillis = INITIAL_RETRY_MILLIS;
+        while (!stopped) {
+            String versionBeforeWatch = lastProcessedVersion;
+            String failure;
+            Duration retryAfter = Duration.ZERO;
 
-                    String resourceVersion = null;
-                    JSONObject metadata = (JSONObject) obj.get("metadata");
-                    if (metadata != null) {
-                        resourceVersion = (String) metadata.get("resourceVersion");
-                    }
-
-                    System.out.println("Type: " + type);
-                    System.out.println("Resource Version: " + resourceVersion);
-                    this.lastProcessedVersion = resourceVersion;
-
-                    if (type.equalsIgnoreCase("MODIFIED") || type.equals("ADDED")) {
-
-                        this.processedResources.add(resourceVersion);
-                        
-                        com.tremolosecurity.openunison.crd.OpenUnison ou = JSON.getGson().fromJson(obj.toString(), OpenUnison.class);
-
-                        if (this.hasObjectChanged(obj)) {
-                            boolean succeeded = false;
-                            System.out.println("Resource " + resourceVersion + " changed, processing");
-                            try {
-
-                                this.processObject(ou,obj, (String) metadata.get("name"));
-                                succeeded = true;
-                            } catch (Throwable t) {
-                                System.out.println("Could not process request:");
-                                t.printStackTrace();
-                                succeeded = false;
-
-                            }
-
-                            patchStatus(obj, metadata, succeeded);
-
-
-
-
-                        } else {
-                            System.out.println("Resource " + resourceVersion + " has not changed, not processing");
-
-                            
-
-                        }
-                    } else if (type.equalsIgnoreCase("DELETED")) {
-                        this.processedResources.add(resourceVersion);
-                        
-                        com.tremolosecurity.openunison.crd.OpenUnison ou = JSON.getGson().fromJson(obj.toString(), OpenUnison.class);
-
-                        try {
-
-                            Generator gensecret = new Generator();
-                            gensecret.deleteSecrets(ou,cluster,(String) metadata.get("name"));
-                            WebHookManager whm = new WebHookManager(obj,ou,cluster,gensecret);
-                            whm.onDelete();
-                            
-                        } catch (Throwable t) {
-                            System.out.println("Could not process request:");
-                            t.printStackTrace();
-                            
-
-                        }
-                    } else if (type.equalsIgnoreCase("BOOKMARK")) {
-                        // do nothing, we already have the resource version
-                    } else if (type.equalsIgnoreCase("ERROR")) {
-                        String msg = (String) obj.get("message");
-                            int indexstart = msg.indexOf('(');
-                            if (indexstart == -1) {
-                                //i'm not really sure how to handle this
-                                throw new Exception(String.format("Could not process watch %s",msg));
-                            } else {
-                                int indexend = msg.indexOf(')');
-                                String newResourceId = msg.substring(indexstart+1,indexend);
-                                this.lastProcessedVersion = newResourceId;
-                                this.processedResources.add(newResourceId);
-                            }
-                    }
-
+            try {
+                if (lastProcessedVersion == null) {
+                    listAndReconcile(http, deadlines);
                 }
+                if (stopped) {
+                    return;
+                }
+
+                versionBeforeWatch = lastProcessedVersion;
+                long started = System.nanoTime();
+                watchOnce(http, deadlines);
+                Duration elapsed = Duration.ofNanos(System.nanoTime() - started);
+                if (elapsed.compareTo(Duration.ofMillis(Math.min(5, timeoutSeconds) * 500L)) >= 0) {
+                    backoffMillis = INITIAL_RETRY_MILLIS;
+                    System.out.println("OpenUnison watch reached EOF after " + elapsed
+                            + ", reconnecting from " + lastProcessedVersion);
+                    continue;
+                }
+                failure = "watch reached EOF shortly after opening";
+            } catch (WatchHttpException e) {
+                if (e.statusCode == 410) {
+                    lastProcessedVersion = null;
+                } else if (!e.isRetryable()) {
+                    throw e;
+                }
+                failure = e.getMessage();
+                retryAfter = e.retryAfter;
+            } catch (IOException | org.json.simple.parser.ParseException e) {
+                if (Thread.currentThread().isInterrupted() && !stopped) {
+                    InterruptedException interrupted = new InterruptedException("OpenUnison watch interrupted");
+                    interrupted.initCause(e);
+                    throw interrupted;
+                }
+                failure = e.toString();
+            }
+
+            if (stopped) {
+                return;
+            }
+            if (lastProcessedVersion != null && !lastProcessedVersion.equals(versionBeforeWatch)) {
+                backoffMillis = INITIAL_RETRY_MILLIS;
+            }
+            long jitteredMillis = ThreadLocalRandom.current().nextLong(backoffMillis / 2, backoffMillis + 1);
+            Duration delay = Duration.ofMillis(jitteredMillis);
+            if (retryAfter.compareTo(delay) > 0) {
+                delay = retryAfter;
+            }
+            System.err.println("OpenUnison watch: " + failure + "; retrying in " + delay);
+            Thread.sleep(delay);
+            backoffMillis = Math.min(backoffMillis * 2, MAX_RETRY_MILLIS);
+        }
+    }
+
+    private void listAndReconcile(HttpClient http, ScheduledThreadPoolExecutor deadlines) throws Exception {
+        HttpResponse<InputStream> response = http.send(apiRequest(cluster.getWatchUrl()), BodyHandlers.ofInputStream());
+        JSONObject snapshot;
+        try (InputStream body = response.body()) {
+            requireOk(response, "LIST");
+            ScheduledFuture<?> deadline = closeAtDeadline(deadlines, body, LIST_BODY_TIMEOUT, "LIST");
+            try {
+                snapshot = parseObject(new String(body.readAllBytes(), StandardCharsets.UTF_8));
+            } finally {
+                deadline.cancel(false);
             }
         }
 
-        if (this.secretsToWatch != null) {
-            this.secretsToWatch.shutdown();
+        String snapshotVersion = resourceVersion(snapshot);
+        if (!(snapshot.get("items") instanceof JSONArray items)) {
+            throw new IOException("OpenUnison LIST response lacks items");
+        }
+        for (Object item : items) {
+            if (stopped) {
+                return;
+            }
+            if (!(item instanceof JSONObject object)) {
+                throw new IOException("Invalid OpenUnison LIST item");
+            }
+            reconcile(object, true);
+        }
+        lastProcessedVersion = snapshotVersion;
+        System.out.println("OpenUnison LIST reconciled at resource version " + snapshotVersion);
+    }
+
+    private void watchOnce(HttpClient http, ScheduledThreadPoolExecutor deadlines) throws Exception {
+        int minimumTimeout = Math.min(MIN_WATCH_TIMEOUT_SECONDS, timeoutSeconds);
+        int serverTimeout = (int) ThreadLocalRandom.current().nextLong(minimumTimeout, (long) timeoutSeconds + 1);
+        String url = cluster.getWatchUrl() + "?watch=true&allowWatchBookmarks=true&timeoutSeconds="
+                + serverTimeout + "&resourceVersion=" + URLEncoder.encode(lastProcessedVersion, StandardCharsets.UTF_8);
+
+        System.out.println("Starting OpenUnison watch at resource version " + lastProcessedVersion
+                + " with server timeout " + serverTimeout + "s");
+        HttpResponse<InputStream> response = http.send(apiRequest(url), BodyHandlers.ofInputStream());
+        try (InputStream body = response.body()) {
+            requireOk(response, "WATCH");
+            Duration timeout = Duration.ofSeconds(serverTimeout).plus(watchGracePeriod);
+            ScheduledFuture<?> deadline = closeAtDeadline(deadlines, body, timeout, "WATCH");
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8))) {
+                while (!stopped) {
+                    String line = reader.readLine();
+                    if (line == null) {
+                        return;
+                    }
+                    if (!stopped && !line.isBlank()) {
+                        handleEvent(parseObject(line));
+                    }
+                }
+            } finally {
+                deadline.cancel(false);
+            }
+        }
+    }
+
+    private HttpRequest apiRequest(String url) {
+        return HttpRequest.newBuilder(URI.create(url))
+                .timeout(HEADER_TIMEOUT)
+                .header("Authorization", "Bearer " + cluster.loadToken())
+                .header("Accept", "application/json")
+                .GET()
+                .build();
+    }
+
+    private static ScheduledFuture<?> closeAtDeadline(ScheduledThreadPoolExecutor deadlines, InputStream body,
+            Duration timeout, String operation) {
+        return deadlines.schedule(() -> {
+            System.err.println("OpenUnison " + operation + " response body exceeded " + timeout + "; closing it");
+            try {
+                // Closing the raw body can wake a blocked readLine without taking the reader's lock.
+                body.close();
+            } catch (IOException e) {
+                System.err.println("Could not close OpenUnison " + operation + " response body: " + e);
+            }
+        }, timeout.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private static void requireOk(HttpResponse<?> response, String operation) throws WatchHttpException {
+        if (response.statusCode() != 200) {
+            Duration retryAfter = response.headers().firstValue("Retry-After")
+                    .map(Operator::parseRetryAfter)
+                    .orElse(Duration.ZERO);
+            throw new WatchHttpException(operation, response.statusCode(), null, retryAfter);
+        }
+    }
+
+    private static Duration parseRetryAfter(String value) {
+        try {
+            return Duration.ofSeconds(Math.max(0, Long.parseLong(value)));
+        } catch (NumberFormatException ignored) {
+            try {
+                Duration delay = Duration.between(Instant.now(),
+                        ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
+                return delay.isNegative() ? Duration.ZERO : delay;
+            } catch (DateTimeParseException invalidDate) {
+                return Duration.ZERO;
+            }
+        }
+    }
+
+    private static JSONObject parseObject(String json) throws IOException, org.json.simple.parser.ParseException {
+        if (new JSONParser().parse(json) instanceof JSONObject object) {
+            return object;
+        }
+        throw new IOException("Expected an OpenUnison API JSON object");
+    }
+
+    private static String resourceVersion(JSONObject object) throws IOException {
+        if (object.get("metadata") instanceof JSONObject metadata
+                && metadata.get("resourceVersion") instanceof String version && !version.isBlank()) {
+            return version;
+        }
+        throw new IOException("OpenUnison API object lacks metadata.resourceVersion");
+    }
+
+    private void handleEvent(JSONObject event) throws Exception {
+        if (!(event.get("type") instanceof String type) || !(event.get("object") instanceof JSONObject object)) {
+            throw new IOException("Invalid OpenUnison watch event");
+        }
+        if ("ERROR".equals(type)) {
+            // A watch ERROR is a Kubernetes Status, not an OpenUnison resource.
+            int statusCode;
+            if (object.get("code") instanceof Number code) {
+                statusCode = code.intValue();
+            } else if ("Expired".equals(object.get("reason")) || "Gone".equals(object.get("reason"))) {
+                statusCode = 410;
+            } else {
+                statusCode = 0;
+            }
+            Duration retryAfter = Duration.ZERO;
+            if (object.get("details") instanceof JSONObject details
+                    && details.get("retryAfterSeconds") instanceof Number seconds) {
+                retryAfter = Duration.ofSeconds(Math.max(0, seconds.longValue()));
+            }
+            String message = object.get("message") instanceof String text ? text : null;
+            throw new WatchHttpException("WATCH", statusCode, message, retryAfter);
         }
 
-        System.out.println("Watch ended");
+        String version = resourceVersion(object);
+        switch (type) {
+            case "ADDED", "MODIFIED" -> reconcile(object, false);
+            case "DELETED" -> reconcileDeletion(object);
+            case "BOOKMARK" -> { }
+            default -> throw new IOException("Unknown OpenUnison watch event type " + type);
+        }
+        lastProcessedVersion = version;
+        System.out.println("OpenUnison watch handled " + type + " at resource version " + version);
+    }
+
+    private void reconcile(JSONObject object, boolean fromList) throws Exception {
+        String version = resourceVersion(object);
+        JSONObject metadata = (JSONObject) object.get("metadata");
+        OpenUnison ou = JSON.getGson().fromJson(object.toString(), OpenUnison.class);
+        if (hasObjectChanged(object)) {
+            System.out.println("Resource " + version + " changed, processing");
+            boolean succeeded = false;
+            try {
+                processObject(ou, object, (String) metadata.get("name"));
+                succeeded = true;
+            } catch (InterruptedException e) {
+                throw e;
+            } catch (Exception e) {
+                System.err.println("Could not process request:");
+                e.printStackTrace();
+            }
+            patchStatus(object, metadata, succeeded);
+        } else if (fromList) {
+            // Items whose spec is already applied still need to be registered with the Secret watcher.
+            ou.getSpec().getKeyStore().getKeyPairs().getKeys().forEach(keySpec -> {
+                String targetNs = keySpec.getCreateData().getTargetNamespace();
+                if (targetNs == null || targetNs.isBlank()) {
+                    targetNs = cluster.getNamespace();
+                }
+                String secretName = keySpec.getTlsSecretName();
+                if (secretName == null || secretName.isBlank()) {
+                    secretName = keySpec.getName();
+                }
+                secretsToWatch.addSecret(targetNs, secretName, keySpec.getName(), ou);
+            });
+        }
+    }
+
+    private void reconcileDeletion(JSONObject object) throws InterruptedException {
+        JSONObject metadata = (JSONObject) object.get("metadata");
+        OpenUnison ou = JSON.getGson().fromJson(object.toString(), OpenUnison.class);
+        try {
+            Generator generator = new Generator();
+            generator.deleteSecrets(ou, cluster, (String) metadata.get("name"));
+            new WebHookManager(object, ou, cluster, generator).onDelete();
+        } catch (InterruptedException e) {
+            throw e;
+        } catch (Exception e) {
+            System.err.println("Could not process deletion:");
+            e.printStackTrace();
+        }
+    }
+
+    private static final class WatchHttpException extends IOException {
+        private final int statusCode;
+        private final Duration retryAfter;
+
+        private WatchHttpException(String operation, int statusCode, String message, Duration retryAfter) {
+            super(operation + " failed with status " + statusCode + (message == null ? "" : ": " + message));
+            this.statusCode = statusCode;
+            this.retryAfter = retryAfter;
+        }
+
+        private boolean isRetryable() {
+            return statusCode == 0 || statusCode == 401 || statusCode == 408 || statusCode == 429
+                    || (statusCode >= 500 && statusCode < 600);
+        }
     }
 
     private void patchStatus(JSONObject obj, JSONObject metadata, boolean succeeded)
@@ -301,8 +436,11 @@ public class Operator {
         }
     }
 
-    public void endWatch() {
-        this.continueWatch = false;
+    public synchronized void endWatch() {
+        stopped = true;
+        if (watchThread != null && watchThread != Thread.currentThread()) {
+            watchThread.interrupt();
+        }
     }
 
     private void processObject(com.tremolosecurity.openunison.crd.OpenUnison ou,JSONObject ouJson,String name) throws Exception {

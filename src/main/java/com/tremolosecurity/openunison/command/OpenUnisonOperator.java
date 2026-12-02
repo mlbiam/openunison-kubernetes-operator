@@ -58,15 +58,8 @@ public class OpenUnisonOperator {
         cluster.findVersion();
 
         if (command.equalsIgnoreCase("operator")) {
-            Operator operator = new Operator(cluster,60*100,admmissionHooks,mutationHooks);
-            operator.init();
-
-            try {
-                operator.runWatch();
-            } catch (Throwable t) {
-                System.out.println("Problem running watch, restarting");
-                t.printStackTrace();
-            }
+            Operator operator = new Operator(cluster, 240, admmissionHooks, mutationHooks);
+            operator.runWatch();
         } else if (command.equalsIgnoreCase("check-certs")) {
             System.out.println("Checking certificats in namespace");
             CheckCerts checkCerts = new CheckCerts();
